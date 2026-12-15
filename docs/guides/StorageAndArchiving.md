@@ -92,9 +92,36 @@ To recover an archive, verify its SHA-256 if provided, list contents with `tar -
 
 ## Read-only sharing with gen0018
 
-For the completed run, the owner configured group traversal on ancestors (group execute, no group write) and group read/traverse on the campaign tree. Setgid on new output parents gives group inheritance; v1.2.2 launchers set `umask 027`. Expected directory mode 2750, regular file mode 0640, group `gen0018`. Setgid does not change existing children. Set ownership and permissions on the intended project, run and output parents before submission; do not broaden permissions of unrelated directories. Verify with `namei -l` and `stat`, and ask a collaborator to open a representative file from their own account. Sampled production files had the correct group and read-only permissions; independent colleague confirmation was not reported. No recursive permission change is needed on the completed run. Older index verification rejected harmless ctime changes; v1.2.2 tolerates those while preserving SHA verification.
+This section describes **read-only** collaboration, where group `gen0018` may inspect the project, data and reports but not edit the scientific run. The normal target is directory mode `2750` (`drwxr-s---`), regular file mode `0640` (`-rw-r-----`), and group `gen0018`. Other, less restrictive modes can also allow reading, but do not assume that a group-owned directory is accessible: **every ancestor needs group traversal (`x`), every directory within the run needs group read/traverse (`r-x`), and the file itself needs group read (`r`)**.
 
-**v1.2.2 live smoke-test lesson:** the new `Maintenance_Acceptance_v1_2_2` project produced `physical.root` and `ml.root` with mode `0640`, but group `michals` rather than `gen0018`. `umask 027` worked; group inheritance was not configured on that new project's parent. A read-only file is not readable by collaborators unless its **group** is one they belong to and all ancestor directories are traversable. For a shared new project, use a group-owned setgid parent **before** `production_project.py create`; inspect the resulting group/modes on `config`, `runs`, `cases` and outputs. The controller requires that the project itself not exist at creation time. Do not use a blanket recursive permission operation on historical frozen runs; such operations can change metadata used for provenance.
+For example, the observed ancestor modes `drwx--x--- michals:gen0018` on `/pscratch/sd/m/michals`, `MTAS`, and `production` are adequate **for traversal to a known path**. Setgid on `Subsets_92Y`, `variation1` and `runs` propagates group ownership, but **does not prevent restrictive modes** on a staged run.
+
+**Known v1.2.3 limitation:** `stage_inputs.py` uses `tempfile.mkdtemp()` to stage the frozen `run_0001` directory; the temporary run root starts with mode `0700` and is renamed in place. A shared parent with `2750` and `umask 027` does not correct this. Follow [New campaign §5](NewCampaign.md#5-freeze-one-immutable-run) and apply the documented group-access repair **immediately after `freeze`, before submission**. A software correction remains necessary to eliminate this workaround.
+
+### Repair an existing completed run
+
+First confirm no jobs are writing to it, and restrict the operation to the **specific run**, not to all production data:
+
+```bash
+export RUN=/pscratch/sd/m/michals/MTAS/production/Subsets_92Y/variation1/runs/run_0001
+
+# Correct group ownership without dereferencing input symlinks.
+find "$RUN" ! -group gen0018 -exec chgrp -h gen0018 {} +
+# Correct group read/traversal; exclude unrelated users.
+chmod -R g+rX,o-rwx "$RUN"
+# Keep the group inherited by future generated subdirectories.
+find "$RUN" -type d -exec chmod g+s {} +
+
+# Check the *full* path to an actual output, not just to run_0001.
+namei -l "$RUN/cases/case_000000/outputs/physical.root"
+stat -c '%A %U:%G %n' "$RUN/cases/case_000000/outputs/physical.root"
+```
+
+On a large completed campaign this recursive operation may walk millions of files/inodes. Avoid running it repeatedly or while Slurm jobs are active. These commands change group/mode metadata **without altering file contents or SHA-256 values**, but they update filesystem `ctime`. The v1.2.3 scheme index checks stable identity fields and hashes rather than rejecting a harmless `ctime` change. Do not apply blanket permission changes to historical runs unrelated to the access problem.
+
+If the case ROOT file is readable by its group but a collaborator is still blocked, inspect the entire path with `namei -l`, and check their current `gen0018` membership. If the input was staged as a symbolic link (`stage_mode=link`), permissions on the **target file and its actual path** must also allow reading; a symlink's group does not confer access to its target. Ask the collaborator to actually open a representative ROOT file from their own account.
+
+**Two distinct lessons:** (1) The v1.2.2 live smoke test created files with mode `0640` but group `michals`, because the group-owned setgid parent was missing; (2) the new shared v1.2.3 `Subsets_92Y/variation1` project had the proper group-owned ancestors, but its frozen run and/or descendants still required repair. Both group inheritance **and** appropriate modes throughout the output tree are necessary. Setting `umask 027` alone does not solve either problem, and special files created with owner-only modes may require a post-run check even after the freeze workaround.
 
 
 ## Temporary outputs and peak storage

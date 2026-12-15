@@ -25,23 +25,24 @@ Use a unique project name and an existing parent directory. Run the controller f
 
 ### Sharing a new project with group `gen0018`
 
-For a **new** shared project, configure the group on the **parent directory before creating the project**. Group `gen0018` needs execute/traversal rights on higher-level path components (see [Storage and archiving](StorageAndArchiving.md)). Example with a dedicated shared parent, created once by a group member:
+**First prepare the shared parent; do not create the project in this subsection.** The next section makes you choose **one** configuration source (canonical defaults **or** a previous project's six INIs) before running `create`. Earlier versions of this example incorrectly created a project from canonical defaults, even when the intention was to copy an established configuration.
 
 ```bash
 export SCR=/pscratch/sd/m/michals/MTAS
 export TREE=/global/common/software/gen0018/mtas/mtas-simulation-v1.2.3
-export SHARED_PARENT="$SCR/production/shared-gen0018"
+export SHARED_PARENT="$SCR/production/shared-gen0018"  # choose your directory
 umask 027
-install -d -m 2750 -g gen0018 "$SHARED_PARENT"  # if not already set up
+install -d -m 2750 -g gen0018 "$SHARED_PARENT"  # create once if needed
 stat -c '%A %U:%G %n' "$SHARED_PARENT"
-# New project path must NOT exist yet.
-export PROJECT="$SHARED_PARENT/MyNewCampaign"
+export PROJECT="$SHARED_PARENT/MyNewCampaign"   # path must not already exist
 test ! -e "$PROJECT"
-python3 "$TREE/scripts/production_project.py" create --tree "$TREE" --project-dir "$PROJECT"
-stat -c '%A %U:%G %n' "$PROJECT" "$PROJECT/config" "$PROJECT/runs"
+namei -l "$SHARED_PARENT"                       # confirm group traversal on ancestors
+# Continue with Section 2: choose one create command, with or without --from-config.
 ```
 
-The setgid bit on directories propagates the `gen0018` group to new children; `umask 027` removes group write access for newly created files, but it **does not choose the group**, and `shutil.copy2` may preserve a template file's mode. Inspect the *small editable* new project before freeze; if sharing is required, correct the copied configuration file permissions before freezing. Check again after the first shard creates output files; expected ROOT outputs are `-rw-r----- user:gen0018` (and parent directories must be traversable). The original 100k campaign had this setup; the v1.2.2 four-case smoke-test instead inherited personal group `michals`. Do not change the completed 100k run to correct unrelated test-file permissions.
+The shared parent should be `drwxr-s--- ...:gen0018` (mode `2750`); every ancestor needs **execute** permission for the colleague's group. An ancestor such as `/pscratch/sd/m/michals` may be `drwx--x---` for `gen0018`: this permits traversal to known paths without listing the ancestor. See [Storage and archiving](StorageAndArchiving.md) for the full permission rules.
+
+Setgid on a directory normally propagates its group to newly created children. `umask 027` sets useful defaults for normal file creation, **but neither setting guarantees that every generated directory and file will be group-readable**. In particular, the v1.2.3 staging script uses an owner-only temporary directory for the frozen run. The required post-`freeze` workaround is described in Section 5.
 
 ## 2. Create from defaults OR an established project
 
@@ -60,7 +61,18 @@ The setgid bit on directories propagates the `gen0018` group to new children; `u
   --from-config /absolute/path/to/PreviousProject/config
 ```
 
-Choose **one**, not both. `create` refuses to overwrite a directory that already exists. The defaults route uses `config/production/Campaign.ini`, four `config/defaults/*.ini`, and a **no-contaminants** example `Mixture.ini`; decide explicitly whether that last choice is appropriate. The previous-project route copies all six independent INIs.
+Choose **one**, not both. **If you followed the shared-parent example above, this is where you first create `PROJECT`.** `create` refuses to overwrite a directory that already exists. The defaults route uses `config/production/Campaign.ini`, four `config/defaults/*.ini`, and a **no-contaminants** example `Mixture.ini`; decide explicitly whether that last choice is appropriate. The previous-project route copies all six independent INIs.
+
+For a shared project, immediately check the group and modes of the new directories and copied configuration files (the latter may retain permissions from the source):
+
+```bash
+stat -c '%A %U:%G %n' "$PROJECT" "$PROJECT/config" "$PROJECT/runs"
+ls -l "$PROJECT/config"
+# Optional: make copied INIs readable by gen0018 but not by unrelated users.
+chmod 640 "$PROJECT"/config/*.ini
+```
+
+Expect the directories to have group `gen0018` and setgid (`s` in the group-execute position). If not, correct the parent directory before `freeze` rather than assuming that `umask` alone will fix group inheritance.
 
 Your project now contains:
 
@@ -140,6 +152,29 @@ export RUN="$PROJECT/runs/run_0001"
 
 This creates a new `runs/run_NNNN` directory and freezes the six INIs, paths, relevant SHA-256 hashes, input references, seeds, case ranges and orchestration program hashes. It does **not** edit the original project configs. Run `run_0002` is created the next time you freeze; don't overwrite `run_0001`.
 
+### Required v1.2.3 workaround for shared runs (after `freeze`, before `submit`)
+
+**Do not rely on the setgid parent and `umask 027` alone.** In v1.2.3, `scripts/stage_inputs.py` creates the frozen run through `tempfile.mkdtemp()`, which initially gives the temporary **run root** mode `0700`; renaming it to `run_0001` does not restore group access. Its initial descendants can also acquire the wrong group or restrictive modes. Thus a project's `runs/` directory may be `2750` even though colleagues cannot open the new frozen run. This is a known staging-permissions defect; the following is a workaround, **not a change to the scientific software or frozen data**.
+
+For a project intentionally shared read-only with `gen0018`, run these commands **after every `freeze` and before any jobs are submitted**, while the new run is still small:
+
+```bash
+# RUN must point to the newly frozen run, not the whole production directory.
+export RUN="$PROJECT/runs/run_0001"  # use the run ID printed by freeze
+
+test -d "$RUN" && echo "Run found: $RUN"  # stop and correct RUN if this fails
+find "$RUN" ! -group gen0018 -exec chgrp -h gen0018 {} +
+chmod -R g+rX,o-rwx "$RUN"                       # group can read/traverse; no access for others
+find "$RUN" -type d -exec chmod g+s {} +        # inherit gen0018 in later subdirectories
+
+stat -c '%A %U:%G %n' "$RUN" "$RUN/config" "$RUN/jobs"
+namei -l "$RUN"
+```
+
+The run directory should now show `drwxr-s--- ...:gen0018`. `chmod -R` does **not** follow staged input symlinks; collaborators must also have read and traversal access to the **actual target** files (decay XML, background, correction and any contaminant inputs). Do not change permissions on those shared masters as part of this run-specific procedure.
+
+This step does not edit file contents or change the scientific hashes, but it does change filesystem metadata. For a run already processing jobs, do not recursively modify its files; wait until it is idle or completed. See [Storage and archiving — Read-only sharing](StorageAndArchiving.md#read-only-sharing-with-gen0018) for the completed-run repair and collaborator verification. A future software patch should fix staging permissions directly; the manual alone cannot guarantee future outputs with explicitly owner-only file modes.
+
 ```text
 runs/run_0001/
   config/                       # frozen six INIs plus per-case configurations
@@ -208,6 +243,16 @@ squeue -u "$USER"
 ```
 
 Use `campaign_metrics.py --require-complete` **after** all stages have passed; while running, the normal `status` command is more appropriate. For Slurm job IDs, array states, pending reasons, logs, and the difference between `COMPLETED` and scientifically validated, see [Check NERSC job status](CheckingJobs.md). For errors and reruns use [Recovery](Recovery.md). For output contents see [Inspect outputs](InspectOutputs.md), and for archiving see [Storage](StorageAndArchiving.md).
+
+For **shared** campaigns, also verify one real product **after the first successful case** and again after completion; a readable run directory alone does not prove that inner directories or files are readable:
+
+```bash
+CASE="$RUN/cases/case_000000"
+namei -l "$CASE/outputs/physical.root"
+stat -c '%A %U:%G %n' "$CASE/outputs/physical.root" "$CASE/outputs/ml.root"
+```
+
+For `scope=full`, the normal expectation is group-readable ROOT files, e.g. `-rw-r----- ...:gen0018`. Ask a colleague in `gen0018` to open a representative file **from their own account**, not just to inspect `stat` output from yours. If permissions still block access, use the completed-run procedure in [Storage and archiving](StorageAndArchiving.md#read-only-sharing-with-gen0018). For runs containing millions of filesystem entries, plan any recursive repair as a one-time maintenance task after jobs finish; do not repeatedly traverse the tree during active production.
 
 ## Operator principles
 
